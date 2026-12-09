@@ -33,3 +33,17 @@ def plan(records, capacity):
         "unconfirmed_candidates": sum(row["review"] and not row["confirmed"] for row in records),
         "checks_by_reading": dict(sorted(Counter(row["reading_to_compare"] for row in items).items())),
     }
+
+
+# ---------------------------------------------------------------------------
+# Whole-shift segmented handover re-exports (additive; the window planner above
+# is unchanged).  The canonical implementation lives in shift_handoff.py.
+# ---------------------------------------------------------------------------
+from src.domain.shift_handoff import (  # noqa: E402,F401
+    SIGNATURE_POLICY,
+    ShiftRuleError,
+    merge_segments as merge_shift_segments,
+    replay_shift as replay_segmented_shift,
+    replay_shift as replay_segments,
+    signature_state as shift_signature_state,
+)

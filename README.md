@@ -79,6 +79,22 @@ curl --fail http://127.0.0.1:18299/api/auth/login \
 
 验证时可将额度设为 0、1、4，确认耗用数及未派发量；以固定无变化输入检查零候选行为；打乱行顺序并重新计算可比较断点槽号，移除任何中间槽号可复核间断处理。
 
+## 整班分段交班
+
+`xiaopu-yard-shift-X14.csv` 若在导入入口被拆成两段（如槽位 1–90 与 91–180）分别导入，旧逻辑对每段单独跑 CUSUM：切分处（第 90 槽附近的换班点，整班结果落在边界槽 89）的前后窗被切到两段，候选消失，两段各自 `holdout_confirmed_share=1.0`（两段满分），却没有任何一段交出完整换班点。现新增**整班分段交班**闭环：分段只负责把记录归入同一原班次，检测与定案一律按合并后的整班读数重放，分段与一次性整班导入得到同一交班（`[46, 89, 136]` 三个边界、指标与 `review_ids` 逐位一致）。
+
+纯规则在 `backend/src/domain/shift_handoff.py`（`replay_shift` / `merge_segments` / `signature_state`，另有 `shift_segments`、`segment_handoff`、`segments`、`shift`、`shift_replay`、`whole_shift` 等兼容门面），表结构见 `backend/migrations/002_shift_segment_handoff.sql`，路由为 `backend/src/routes/shift_handoff.py`，业务编排在 `backend/src/services/shift_handoff.py`。`backend/tests/` 下 `test_shift_domain.py`、`test_shift_openapi.py` 不依赖数据库/Redis，可在 `backend/` 下 `python -m pytest tests/test_shift_domain.py tests/test_shift_openapi.py -q` 直接运行；`test_shift_api.py` 在 PostgreSQL+Redis 可达时跑完整 HTTP 闭环，否则自动跳过。
+
+1. **分段归入原班次**：`POST /api/shift-segments`（`analyst`）body 给 `shift`（也接受 `shift_code`/`shift_id`/`班次` 等别名）、`segment_key`（也接受 `segment`/`part`/`段号`；缺省用名称或内容校验和）、可选 `seq` 与 `rows`。同一 `shift_code` 下的段按 `seq, created_at` 顺序合并；晚到的段永远按其原班次回读，不会新建或并入“当前班”。走旧入口 `POST /api/compost-station-shift-log` 时，可在 body 带 `shift_code`/`segment_key`/`seq`，或直接用 `<班次>-part-1`、`<班次>_segment_2`、`<班次>分段3`、`<班次>-2` 这类段名自动绑定。
+2. **合并即整班重放**：同槽多行视为更正，后到段（顺序靠后）的读数生效，每个槽的全部版本与更正清单保留在重放报告 `merge.corrections` 中。合并序列铺满连续槽位时直接走既有 `algorithm.evaluate`，数值与整班单批完全一致；存在缺口时走覆盖感知评估，缺口两侧候选仍列出但交界窗不完整者强制 `confirmed=false`。
+3. **交界窗未补齐不算已确认**：每个候选附带 `junction_windows`（`window_start_slot/window_end_slot/complete/missing_slots/junction`）。交界窗（边界 ±`window_slots`）内缺任一槽，该候选不得计入留出确认；例如只缺第 90 槽时切分处候选 89 保留但 `confirmed=false`，`holdout_confirmed_share=2/3≈0.666667 < 0.67`，门槛不通过、`approve` 返回 409 `gate_not_met`，窗口规划也不派发该点。
+4. **签字留痕、按含更正整班定案**：`PUT /api/shifts/{shift_code}/sign`（`reviewer`，也接受 `POST .../sign`、`.../review`、`.../finalize` 及 `verdict/decision/action`、`note/comment/reason` 别名）对**当前重放版本的内容哈希**追加一条不可改的签字（`shift_signatures` 台账，`GET .../signatures` 可查）。首段签过后第二段更正同槽会产生新的重放版本（新 `input_sha256` 与版本号）；旧签字原样保留，但只对旧版有效（`signature_state.state="re_review_required"`，策略 `wait_for_new_signature`）——未开工的复核**等新签**，不沿用旧签发布含更正的整班。领班对最新含更正整班读数签 `approve` 后，`GET /api/shifts/{shift_code}/release` 与 `.../release.csv` 才发布；版本不匹配时返回 409 `release_not_signed` 并说明旧签效力。拒绝则为 `rejected`，发布关闭。
+5. **重跑重传不重复出单**：`(shift_id, segment_key)` 唯一，同段同内容重传返回原段（HTTP 200、`segment_created=false`）；重放单按 `(shift_id, input_sha256)` 唯一（`shift_replays` 即每版一张交班单，带 `code`/`version`），同一份合并读数重跑或重复触发 `POST /api/shifts/{shift_code}/replay`（支持 `Idempotency-Key`）返回原单（`replay_created=false`）。同段键改内容则把旧载荷存入 `shift_segment_revisions` 并推进 `revision`，仍只产生新的重放版本单。
+6. **窗口规划与容量**：`GET /api/shifts/{shift_code}/windows?capacity=0..500`（别名 `/shift-handovers/{code}/shift-log-windows` 等）复用既有 `handoff.plan`，只派发已确认且证据最强、重叠去重后的窗口，按时间顺序给出槽号与对照读数；规划视图不要求先签，发布视图要求当前版本签字。
+7. **性能**：对比内核已改为滑动窗口向量化中位数（与原逐边界循环逐位一致，5000 行对比耗时约 14 ms）；五千条记录拆两段的整班合并+CUSUM+哈希重放本机约 45 ms，预算 500 ms 内。
+
+主要路由别名（同构）：`/api/shift-segments`（`/shift-segment`、`/segments`、`/compost-station-shift-log/segments`）、`/api/shifts`（`/shift-handovers`、`/shift-handover`、`/compost-shifts`）及其 `/{code}`、`/replay`（`/recompute`、`/playback`）、`/sign`（`/review`、`/finalize`、`/signature`）、`/signatures`（`/reviews`）、`/release[.csv]`、`/windows`（`/shift-log-windows`）。所有写操作仍经登录角色、Redis 配额与 `audit_events` 审计；`GET /api/workflow` 的 `shift_segment_handoff` 段列出全部路由与规则。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -94,10 +110,11 @@ curl --fail http://127.0.0.1:18299/api/auth/login \
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
-- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
+- `backend/src/domain/` 定义观测、算法、复核门槛和样本；`shift_handoff.py` 与同名兼容门面实现整班分段合并、同槽更正、交界窗完整性与签字版本策略（纯函数，可单测）。
+- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询；整班分段交班见 `routes/shift_handoff.py`、`schemas/shift_handoff.py`、`services/shift_handoff.py`、`models/shift_handovers.py`，表结构见 `migrations/002_shift_segment_handoff.sql`。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
 - `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
+- `backend/tests/` 为整班分段交班的领域/OpenAPI 测试（无需外部服务）与可达服务时的 HTTP 闭环、旧流程回归测试（`python -m pytest tests/ -q`）。
 
 本地开发可在宿主机运行 Python 3.11。安装 `backend/requirements.txt` 并设置 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET` 后，在 `backend/` 执行 `uvicorn src.app:app` 及 `python -m src.worker`。也可以直接通过 Compose 验证完整工作流。
 

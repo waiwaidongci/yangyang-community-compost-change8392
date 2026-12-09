@@ -28,6 +28,14 @@ def ingest(data, actor_id):
             raise Problem(409, "dataset_name_conflict", "That name already identifies different observations.")
         if created:
             audit.record(conn, actor_id, "dataset.ingested", item["id"], {"rows": len(rows), "checksum": checksum})
+    # The original import entry also feeds the whole-shift segmented handover:
+    # an explicit shift binding or a part-suffixed name registers this batch as
+    # one segment of its original shift and replays the merged shift.
+    from src.services import shift_handoff as shift_service
+
+    shift_service.attach_dataset_segment(
+        data=data, item=item, rows=rows, checksum=checksum, actor_id=actor_id
+    )
     return item
 
 

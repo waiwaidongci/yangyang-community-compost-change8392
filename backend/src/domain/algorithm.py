@@ -11,16 +11,42 @@ CONFIRM_THRESHOLD = 2.7
 
 
 def contrasts(values, width, scout_mask, scales):
-    """Compute median-based cumulative level contrasts at possible boundaries."""
+    """Compute median-based cumulative level contrasts at possible boundaries.
+
+    The window medians are evaluated over sliding windows with masked hold-out
+    rows, vectorised across every boundary.  The arithmetic is identical to the
+    explicit per-boundary loop (same selected rows, same medians); the vector
+    form keeps a 5000-slot whole-shift replay comfortably inside its budget.
+    """
+    n = len(values)
+    windows = np.lib.stride_tricks.sliding_window_view(values, width, axis=0)
+    windows = np.swapaxes(windows, 1, 2)  # (boundary_starts, width, channels)
+    mask_windows = np.lib.stride_tricks.sliding_window_view(scout_mask, width, axis=0)
+    count = n - 2 * width + 1  # boundaries i in [width, n-width]
+
+    left_windows = windows[0:count]
+    right_windows = windows[width:n - width + 1]
+    left_scout = mask_windows[0:count]
+    right_scout = mask_windows[width:n - width + 1]
+
+    left_discovery = left_windows.copy()
+    right_discovery = right_windows.copy()
+    left_discovery[~left_scout] = np.nan
+    right_discovery[~right_scout] = np.nan
+
+    left_confirmation = left_windows.copy()
+    right_confirmation = right_windows.copy()
+    left_confirmation[left_scout] = np.nan
+    right_confirmation[right_scout] = np.nan
+
     discovery = np.zeros_like(values)
     confirmation = np.zeros_like(values)
-    for i in range(width, len(values) - width + 1):
-        previous = slice(i - width, i)
-        following = slice(i, i + width)
-        left, right = values[previous], values[following]
-        scout_left, scout_right = scout_mask[previous], scout_mask[following]
-        discovery[i] = np.median(right[scout_right], axis=0) - np.median(left[scout_left], axis=0)
-        confirmation[i] = np.median(right[~scout_right], axis=0) - np.median(left[~scout_left], axis=0)
+    discovery[width:n - width + 1] = (
+        np.nanmedian(right_discovery, axis=1) - np.nanmedian(left_discovery, axis=1)
+    )
+    confirmation[width:n - width + 1] = (
+        np.nanmedian(right_confirmation, axis=1) - np.nanmedian(left_confirmation, axis=1)
+    )
     return discovery / scales, confirmation / scales
 
 
